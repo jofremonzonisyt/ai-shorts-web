@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Publica a su hora los Reels de Instagram programados de AI Shorts.
 
-Cada publicación pendiente es un borrador de release con la etiqueta `ig-<episodio>`, creado desde el Mac por
-`scripts/publish-api.py --episode <ID> instagram-schedule` del repositorio privado de AI Shorts. Los borradores sólo
+Cada publicación pendiente es un borrador de release con la etiqueta `ig-<episodio>`. Lo crea este mismo flujo a partir
+de una rama `ig/<episodio>` (vídeo, portada y `programa.json`) que empuja `scripts/publish-api.py --episode <ID>
+instagram-schedule` del repositorio privado de AI Shorts, y después borra la rama: así basta un `git push`, lo único que
+puede hacer Claude Code en la nube, que no crea releases ni secretos (086). El token de Instagram viaja cifrado con la
+clave del secreto IG_KEY (`igTokenEnc`), porque cambia en cada renovación; sin él se usa el secreto IG_TOKEN. Los borradores sólo
 los ve quien tiene escritura en este repositorio. El cuerpo del release es un JSON con la hora (`scheduledAt`), el
 caption, la cuenta y el estado; los archivos adjuntos son el vídeo y la portada.
 
@@ -13,7 +16,7 @@ adjuntos. El release vuelve a borrador con el resultado en el cuerpo, para que e
 Cada paso se escribe en el cuerpo antes del siguiente: una ejecución interrumpida se retoma sin duplicar el
 contenedor ni la publicación. El registro de este repositorio es público: no imprimir secretos, URLs ni caption.
 """
-import json, os, sys, time
+import hashlib, json, os, subprocess, sys, time
 from datetime import datetime, timezone, timedelta
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -23,6 +26,8 @@ REPO = os.environ['GITHUB_REPOSITORY']
 GH = 'https://api.github.com/repos/' + REPO
 GH_TOKEN = os.environ['GH_TOKEN']
 IG_TOKEN = os.environ.get('IG_TOKEN', '')
+IG_KEY = os.environ.get('IG_KEY', '')
+UPLOADS = 'https://uploads.github.com/repos/' + REPO
 IG = 'https://graph.instagram.com/v26.0/'
 WORKFLOW = 'instagram-programado.yml'
 LEAD = timedelta(minutes=20)        # Antelación con la que se crea el contenedor.
@@ -76,6 +81,62 @@ def ig(path, body=None):
     return value
 
 
+def decrypt(blob):
+    """Token cifrado por publish-api.py con openssl (AES-256-CBC, PBKDF2) y la clave IG_KEY."""
+    if not IG_KEY:
+        raise RuntimeError('Falta el secreto IG_KEY para descifrar el token')
+    r = subprocess.run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000', '-a', '-A',
+                        '-pass', 'env:IG_KEY'], input=blob, capture_output=True, text=True)
+    if r.returncode or not r.stdout.strip():
+        raise RuntimeError('No se pudo descifrar el token de Instagram')
+    token = r.stdout.strip()
+    print('::add-mask::' + token)
+    return token
+
+
+def use_token(data):
+    global IG_TOKEN
+    if data.get('igTokenEnc'):
+        IG_TOKEN = decrypt(data['igTokenEnc'])
+    elif not os.environ.get('IG_TOKEN'):
+        raise RuntimeError('Ni igTokenEnc ni el secreto IG_TOKEN')
+    else:
+        IG_TOKEN = os.environ['IG_TOKEN']
+
+
+def ingest(failed):
+    """Convierte cada rama ig/<episodio> en un borrador de release con sus adjuntos y borra la rama."""
+    branches = [b['name'] for b in gh('/branches?per_page=100') if b['name'].startswith('ig/')]
+    if not branches:
+        return
+    tags = {r['tag_name']: r for r in gh('/releases?per_page=100')}
+    for name in branches:
+        tag = 'ig-' + name[3:]
+        try:
+            if tag in tags:
+                raise RuntimeError('ya hay un release %s: conciliarlo antes de programar otra vez' % tag)
+            subprocess.run(['git', 'fetch', '-q', '--depth', '1', 'origin', 'refs/heads/' + name], check=True)
+            show = lambda f: subprocess.run(['git', 'show', 'FETCH_HEAD:' + f], check=True, capture_output=True).stdout
+            data = json.loads(show('programa.json'))
+            files = {data['video']: show(data['video']), data['cover']: show(data['cover'])}
+            for f, sha in ((data['video'], data['videoSha256']), (data['cover'], data['coverSha256'])):
+                if hashlib.sha256(files[f]).hexdigest() != sha:
+                    raise RuntimeError('%s no coincide con su hash' % f)
+            release = gh('/releases', 'POST', {'tag_name': tag, 'name': 'Instagram ' + name[3:], 'draft': True,
+                                               'target_commitish': 'main',
+                                               'body': json.dumps(dict(data, ingestedAt=stamp()), ensure_ascii=False, indent=2)})
+            for f, raw in files.items():
+                status, _ = call(UPLOADS + '/releases/%s/assets?name=%s' % (release['id'], f), 'POST', raw,
+                                 {'Authorization': 'Bearer ' + GH_TOKEN, 'Content-Type': 'application/octet-stream'})
+                if status >= 300:
+                    gh('/releases/%s' % release['id'], 'DELETE')
+                    raise RuntimeError('subida de %s: HTTP %s' % (f, status))
+            gh('/git/refs/heads/' + name, 'DELETE')
+            print('%s: rama convertida en release' % tag)
+        except Exception as error:
+            failed.append('%s: %s' % (name, str(error) if isinstance(error, RuntimeError) else type(error).__name__))
+
+
 def save(release, data):
     """Escribe el estado en el cuerpo del release (fuente de verdad entre ejecuciones)."""
     gh('/releases/%s' % release['id'], 'PATCH', {'body': json.dumps(data, ensure_ascii=False, indent=2)})
@@ -127,8 +188,7 @@ def process(release, data):
             ANNOUNCED.add(tag)
             print('%s: programado, faltan %d min' % (tag, (at - now()).total_seconds() // 60))
         return
-    if not IG_TOKEN:
-        raise RuntimeError('Falta el secreto IG_TOKEN')
+    use_token(data)
     me = ig('me?fields=user_id,username')
     if str(me.get('user_id')) != str(data['igUserId']) or me.get('username') != data['username']:
         raise RuntimeError('El token no es de la cuenta %s' % data['username'])
@@ -188,6 +248,7 @@ def process(release, data):
 def sweep(failed):
     """Procesa lo que toca y devuelve cuántas publicaciones siguen pendientes."""
     pending = 0
+    ingest(failed)
     for release in [r for r in gh('/releases?per_page=100') if r['tag_name'].startswith('ig-')]:
         try:
             data = json.loads(release.get('body') or '{}')
@@ -213,22 +274,15 @@ def sweep(failed):
 
 
 def main():
-    # El cron de GitHub es de mejor esfuerzo (se retrasa o se omite): la ejecución espera dentro del trabajo,
-    # revisando cada minuto, y antes del límite de 6 h se relanza con workflow_dispatch, que siempre crea una
-    # ejecución aunque lo lance el GITHUB_TOKEN. El cron cada 15 min queda de respaldo.
+    # Lo lanza el push de la rama ig/<episodio>. La ejecución espera dentro del trabajo, revisando cada minuto, y antes
+    # del límite de 6 h se relanza con workflow_dispatch, que siempre crea una ejecución aunque lo lance el
+    # GITHUB_TOKEN. El cron horario queda de respaldo (el de GitHub se retrasa o se omite).
     started, failed = now(), []
     while True:
         pending = sweep(failed)
         if not pending:
-            if not failed:
-                # Nada pendiente: el Mac lo vuelve a activar al programar el siguiente. GitHub responde 403 al
-                # desactivar un flujo ya desactivado, que es lo normal en el respaldo del cron: queda en cola tras
-                # la ejecución que publicó y arranca cuando ésta ya lo ha desactivado.
-                if gh('/actions/workflows/%s' % WORKFLOW).get('state') == 'active':
-                    gh('/actions/workflows/%s/disable' % WORKFLOW, 'PUT')
-                    print('Sin publicaciones pendientes: flujo desactivado')
-                else:
-                    print('Sin publicaciones pendientes: el flujo ya estaba desactivado')
+            # El flujo queda activado: el push de una rama ig/** lo lanza, y desde la nube no se puede reactivar (086).
+            print('Sin publicaciones pendientes')
             break
         if now() - started > MAX_RUN:
             gh('/actions/workflows/%s/dispatches' % WORKFLOW, 'POST', {'ref': 'main'})

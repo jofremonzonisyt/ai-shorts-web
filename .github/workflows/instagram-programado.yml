@@ -1,17 +1,19 @@
 # Publica a su hora los Reels de Instagram programados de AI Shorts (borradores de release `ig-<episodio>`).
-# El Mac lo activa y lo lanza al programar; la ejecución espera dentro del trabajo y se relanza antes del límite de
-# 6 h. El cron cada 15 min es sólo de respaldo (el de GitHub se retrasa o se omite: el 2026-11-09 una ejecución lanzada
-# murió con un error interno de GitHub y el cron horario no se disparó en 2 h). Se desactiva cuando no queda nada.
+# Lo lanza el push de una rama ig/<episodio> (vídeo, portada y programa.json), que el flujo convierte en release y borra.
+# La ejecución espera dentro del trabajo y se relanza antes del límite de 6 h. El cron horario es sólo de respaldo (el de
+# GitHub se retrasa o se omite: el 2026-11-09 una ejecución lanzada murió con un error interno de GitHub). Siempre activo.
 # Detalle: .github/scripts/instagram_programado.py
 name: Instagram programado
 
 on:
+  push:
+    branches: ['ig/**']
   schedule:
-    - cron: '8,23,38,53 * * * *'
+    - cron: '8 * * * *'
   workflow_dispatch:
 
 permissions:
-  contents: write   # leer borradores, publicarlos y borrar adjuntos
+  contents: write   # crear y leer borradores, publicarlos, borrar adjuntos y ramas ig/**
   actions: write    # relanzar el flujo y desactivarlo cuando no queda nada
 
 concurrency:
@@ -30,4 +32,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_KEY: ${{ secrets.IG_KEY }}
         run: python3 .github/scripts/instagram_programado.py
