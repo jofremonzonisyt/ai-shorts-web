@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "extraKnownMarketplaces": {
+    "jofremb-harness": {
+      "source": { "source": "github", "repo": "jofremb-git/claude-harness" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": { "harness@jofremb-harness": true }
+}
